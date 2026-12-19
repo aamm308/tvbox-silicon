@@ -30,6 +30,13 @@ extension Store {
         return SubscriptionFiling.away(entry: entry, groups: groups, document: documents[entry.address],
                                        folders: sourceFolders.folders, folderKey: { SourceFolders.key($0, origin: config.origin) })
     }
+
+    /// The addresses of those of `entries` that `isFiledAway`, worked out together.
+    func filedAway(_ entries: [SubscriptionEntry], groups: [SourceGroup]) -> Set<String> {
+        guard let config = subscription else { return [] }
+        return SubscriptionFiling.awayAddresses(entries: entries, groups: groups, documents: documents, folders: sourceFolders.folders,
+                                                folderKey: { SourceFolders.key($0, origin: config.origin) })
+    }
 }
 
 /// Naming a group: a new one (with the source it was made for) or one being renamed.
@@ -101,7 +108,9 @@ struct SourceFolderActions: View {
 
 #if !os(tvOS)
 /// Sources picked to go into a group at once: every source once, leaving out the ones already in it, with a search,
-/// Select All and the sources of one-source subscriptions (a .py or .js added on its own). Nothing moves until Add.
+/// Select All and the sources of one-source subscriptions (a .py or .js added on its own). A turned-off
+/// subscription's sources are here too, under its title marked Off: filing them shouldn't need it turned on
+/// first (#7886). Nothing moves until Add.
 struct SourceFolderPicker: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -111,22 +120,32 @@ struct SourceFolderPicker: View {
 
     /// The sources that can go in, under their groups.
     private var groups: [SourceGroup] {
-        guard let config = store.subscription, let target = store.sourceFolders.folder(id: folder.id) else { return [] }
+        guard let target = store.sourceFolders.folder(id: folder.id) else { return [] }
         let alreadyIn = Set(target.keys)
         var seen = Set<String>()
-        return store.sourceGroups(includeHidden: false).compactMap { group in
+        return store.sourceGroups(includeHidden: false, includeTurnedOff: true).compactMap { group in
             var group = group
             group.sites = group.sites.filter { site in
-                let key = SourceFolders.key(site, origin: config.origin)
+                let key = key(site)
                 return !alreadyIn.contains(key) && seen.insert(key).inserted
             }
             return group.sites.isEmpty ? nil : group
         }
     }
 
+    /// A source's key in the viewer's groups. A turned-off subscription's source carries its own origin; only a
+    /// source with none of its own (a drive's, from the merged subscription) needs the merged origin, and there
+    /// is one whenever such a source is listed.
     private func key(_ site: Site) -> String {
-        guard let origin = store.subscription?.origin else { return "" }
-        return SourceFolders.key(site, origin: origin)
+        SourceFolders.key(site, origin: store.subscription?.origin ?? URL(string: "about:blank")!)
+    }
+
+    /// A group's heading: a turned-off subscription's says so, so its sources aren't mistaken for live ones.
+    private func title(_ group: SourceGroup) -> String {
+        let title = L10n.text(group.title)
+        guard case .subscription(let address) = group.kind,
+              store.subscriptions.first(where: { $0.address == address })?.enabled == false else { return title }
+        return title + " · " + L10n.text("Off")
     }
 
     private var shown: [SourceGroup] {
@@ -138,7 +157,7 @@ struct SourceFolderPicker: View {
     var body: some View {
         let visible = shown.flatMap(\.sites).map(key)
         let allSelected = !visible.isEmpty && visible.allSatisfy { selected.contains($0) }
-        let singleSources = SubscriptionFiling.singleSourceKeys(entries: store.subscriptions, documents: store.documents)
+        let singleSources = SubscriptionFiling.singleSourceKeys(entries: store.subscriptions, documents: store.documents, includeTurnedOff: true)
         let visibleSingles = visible.filter { singleSources.contains($0) }
         NavigationStack {
             List {
@@ -164,7 +183,11 @@ struct SourceFolderPicker: View {
                     Text(L10n.text("No sources available")).foregroundStyle(.secondary)
                 }
                 ForEach(shown) { group in
-                    Section(L10n.text(group.title)) {
+                    // One subscription can hold dozens of sources: its header ticks or unticks them all (#7625),
+                    // as a group's header does in Sources to Search. A search narrows it to the sources shown.
+                    let groupKeys = group.sites.map(key)
+                    let groupAll = groupKeys.allSatisfy { selected.contains($0) }
+                    Section {
                         ForEach(group.sites, id: \.id) { site in
                             let id = key(site)
                             let checked = selected.contains(id)
@@ -182,6 +205,16 @@ struct SourceFolderPicker: View {
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(checked ? [.isSelected] : [])
                             .accessibilityIdentifier("sources.group.picker." + site.key)
+                        }
+                    } header: {
+                        HStack {
+                            Text(title(group))
+                            Spacer()
+                            Button(L10n.text(groupAll ? "Deselect All" : "Select All")) {
+                                if groupAll { selected.subtract(groupKeys) } else { selected.formUnion(groupKeys) }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("sources.group.picker.selectAll." + group.id)
                         }
                     }
                 }
@@ -205,9 +238,8 @@ struct SourceFolderPicker: View {
     }
 
     private func addSelected() {
-        guard let config = store.subscription else { return }
-        let sites = groups.flatMap(\.sites).filter { selected.contains(key($0)) }
-        withAnimation(.smooth) { store.sourceFolders.move(sites, origin: config.origin, to: folder.id) }
+        let keys = groups.flatMap(\.sites).map(key).filter { selected.contains($0) }
+        withAnimation(.smooth) { store.sourceFolders.move(keys: keys, to: folder.id) }
         dismiss()
     }
 }

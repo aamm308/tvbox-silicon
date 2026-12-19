@@ -48,9 +48,11 @@ public struct SourceGroup: Equatable, Sendable, Identifiable {
 public enum SourceGroups {
     /// `folders` are the viewer's own groups (#3670), and `folderKey` a source's key in them: a source in one leaves
     /// Recommended, Drives & Servers, Telegram, its subscription's group or Pinned for it (#5187); taking it back
-    /// out returns it, pin and all.
+    /// out returns it, pin and all. `includeTurnedOff` also lists a turned-off subscription's sources, under its own
+    /// title: filing sources into the viewer's groups is organising, and it shouldn't need the subscription on
+    /// first (#7886). Only the Add Sources picker asks for them; everywhere else a turned-off source stays out.
     public static func make(entries: [SubscriptionEntry], documents: [String: Subscription], builtIns: [Site], builtInOrigin: URL, mergedSites: [Site], pinOrder: [Site], userHidden: (Site) -> Bool, includeHidden: Bool, jarURL: URL?,
-                            folders: [SourceFolder] = [], folderKey: (Site) -> String = { _ in "" }) -> [SourceGroup] {
+                            folders: [SourceFolder] = [], folderKey: (Site) -> String = { _ in "" }, includeTurnedOff: Bool = false) -> [SourceGroup] {
         func isPinned(_ site: Site, fallback: URL) -> Bool {
             let origin = site.origin(or: fallback)
             return pinOrder.contains { $0.sourceKey == site.sourceKey && $0.origin(or: fallback) == origin }
@@ -64,6 +66,21 @@ public enum SourceGroups {
             for (rank, key) in folder.keys.enumerated() where filing[key] == nil { filing[key] = (index, rank) }
         }
         func filed(_ site: Site) -> Bool { !filing.isEmpty && filing[folderKey(site)] != nil }
+        // A turned-off subscription's sources, read from its last good copy and stamped with where they came from,
+        // as the merge stamps the turned-on ones: their group key, hidden state and spider then resolve against
+        // their own subscription, not the merged one's (#7886).
+        var turnedOff: [String: [Site]] = [:]
+        if includeTurnedOff {
+            for entry in entries where !entry.enabled {
+                guard let document = documents[entry.address] else { continue }
+                turnedOff[entry.address] = document.sites.map { site in
+                    var site = site
+                    site.provenance = SourceProvenance(origin: document.origin, spider: document.spiderURL)
+                    return site
+                }
+            }
+        }
+        let turnedOffSites = entries.flatMap { turnedOff[$0.address] ?? [] }
         var groups: [SourceGroup] = []
         let pinnedSites = pinOrder.filter { eligible($0) && !filed($0) }
         if !pinnedSites.isEmpty { groups.append(SourceGroup(kind: .pinned, title: "Pinned Group", sites: pinnedSites)) }
@@ -77,8 +94,8 @@ public enum SourceGroups {
         if !telegramSites.isEmpty { groups.append(SourceGroup(kind: .telegram, title: "Telegram", sites: telegramSites)) }
         if !filing.isEmpty {
             var seen = Set<String>()
-            let candidates = (builtIns + mergedSites.filter { !$0.isBuiltIn } + pinOrder).filter { site in
-                filed(site) && eligible(site) && seen.insert(site.id).inserted
+            let candidates = (builtIns + mergedSites.filter { !$0.isBuiltIn } + pinOrder + turnedOffSites).filter { site in
+                filed(site) && eligible(site) && seen.insert(folderKey(site)).inserted
             }
             for (index, folder) in folders.enumerated() {
                 let own = candidates.filter { filing[folderKey($0)]?.folder == index }
@@ -86,15 +103,22 @@ public enum SourceGroups {
                 if !own.isEmpty { groups.append(SourceGroup(kind: .folder(folder.id), title: folder.name, sites: own)) }
             }
         }
-        for entry in entries where entry.enabled {
+        // Each subscription's sources, gathered in one pass: filtering every merged source again for each subscription took
+        // seconds with hundreds of subscriptions (#7868).
+        var byOrigin: [URL: [Site]] = [:]
+        for site in mergedSites where !site.isBuiltIn {
+            if let origin = site.provenance?.origin { byOrigin[origin, default: []].append(site) }
+        }
+        for entry in entries where entry.enabled || includeTurnedOff {
             guard let origin = documents[entry.address]?.origin else { continue }
-            let own = mergedSites.filter { !$0.isBuiltIn && $0.provenance?.origin == origin && !isPinned($0, fallback: origin) && eligible($0) && !filed($0) }
+            let own = (entry.enabled ? byOrigin[origin] ?? [] : turnedOff[entry.address] ?? [])
+                .filter { !isPinned($0, fallback: origin) && eligible($0) && !filed($0) }
             let arranged = SourceStrategy.arrange(own, where: { _ in true })
             if !arranged.isEmpty { groups.append(SourceGroup(kind: .subscription(entry.address), title: entry.title, sites: arranged)) }
         }
         // Hidden sources leave their groups and wait in one group at the end, where they can be unhidden.
         if !includeHidden {
-            let hidden = (builtIns + mergedSites.filter { !$0.isBuiltIn }).filter { !$0.hidden && $0.canBrowse(jarURL: jarURL) && userHidden($0) }
+            let hidden = (builtIns + mergedSites.filter { !$0.isBuiltIn } + turnedOffSites).filter { !$0.hidden && $0.canBrowse(jarURL: jarURL) && userHidden($0) }
             if !hidden.isEmpty { groups.append(SourceGroup(kind: .hidden, title: "Hidden Sources", sites: hidden)) }
         }
         return groups
@@ -117,11 +141,12 @@ public enum SourceGroups {
 
 /// A subscription's card on the Sources page: which group it opens, and when it gives way to the viewer's own groups.
 public enum SubscriptionFiling {
-    /// The sources of enabled subscriptions that bring exactly one, keyed by their own subscription's address so two
-    /// sources of the same name from different subscriptions stay apart.
-    public static func singleSourceKeys(entries: [SubscriptionEntry], documents: [String: Subscription]) -> Set<String> {
+    /// The sources of subscriptions that bring exactly one, keyed by their own subscription's address so two
+    /// sources of the same name from different subscriptions stay apart. Turned-off ones count only when asked
+    /// (`includeTurnedOff`), as the Add Sources picker asks (#7886).
+    public static func singleSourceKeys(entries: [SubscriptionEntry], documents: [String: Subscription], includeTurnedOff: Bool = false) -> Set<String> {
         Set(entries.compactMap { entry in
-            guard entry.enabled, let document = documents[entry.address], document.sites.count == 1,
+            guard entry.enabled || includeTurnedOff, let document = documents[entry.address], document.sites.count == 1,
                   let site = document.sites.first else { return nil }
             return SourceFolders.key(site, origin: document.origin)
         })
@@ -176,6 +201,27 @@ public enum SubscriptionFiling {
             (group.folderID != nil || group.kind == .hidden) &&
                 group.sites.contains { $0.provenance?.origin == document.origin && filed.contains(folderKey($0)) }
         }
+    }
+
+    /// The addresses of the subscriptions `away` stands down, for all of them at once: asking `away` of each went through
+    /// every group again for every subscription, which took seconds on the Sources page with hundreds of them (#7868).
+    public static func awayAddresses(entries: [SubscriptionEntry], groups: [SourceGroup], documents: [String: Subscription],
+                                     folders: [SourceFolder], folderKey: (Site) -> String) -> Set<String> {
+        guard !folders.isEmpty else { return [] }
+        let filed = Set(folders.flatMap(\.keys))
+        let ids = Set(groups.map(\.id))
+        // The subscriptions, by origin, with a filed source in one of the viewer's groups or in Hidden.
+        var origins = Set<URL>()
+        for group in groups where group.folderID != nil || group.kind == .hidden {
+            for site in group.sites {
+                if let origin = site.provenance?.origin, filed.contains(folderKey(site)) { origins.insert(origin) }
+            }
+        }
+        return Set(entries.compactMap { entry in
+            guard entry.enabled, !ids.contains(entry.address), let document = documents[entry.address],
+                  !document.sites.contains(where: \.isBuiltIn), origins.contains(document.origin) else { return nil }
+            return entry.address
+        })
     }
 }
 

@@ -178,6 +178,17 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     let hidden = SourceGroup(kind: .hidden, title: "Hidden Sources", sites: [site])
     #expect(SubscriptionFiling.away(entry: subscription, groups: [hidden], document: copy, folders: [folder], folderKey: folderKey))
     #expect(!SubscriptionFiling.away(entry: subscription, groups: [hidden], document: copy, folders: [SourceFolder(name: "Mine")], folderKey: folderKey))
+    // All at once, the same answers.
+    let documents = [subscription.address: copy]
+    let address: Set<String> = [subscription.address]
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [group], documents: documents, folders: [folder], folderKey: folderKey) == address)
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [group], documents: documents, folders: [], folderKey: folderKey).isEmpty)
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [hidden], documents: documents, folders: [folder], folderKey: folderKey) == address)
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [hidden], documents: documents, folders: [SourceFolder(name: "Mine")], folderKey: folderKey).isEmpty)
+    // Off, or keeping a group of its own, it stays.
+    #expect(SubscriptionFiling.awayAddresses(entries: [entry(copy.origin.absoluteString, name: "One", enabled: false)], groups: [group], documents: documents, folders: [folder], folderKey: folderKey).isEmpty)
+    let own = SourceGroup(kind: .subscription(subscription.address), title: "One", sites: [])
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [group, own], documents: documents, folders: [folder], folderKey: folderKey).isEmpty)
 }
 
 @Test func driveSourcesGetTheirOwnGroupAfterRecommendedAndKeepTheirOtherGroups() throws {
@@ -287,4 +298,49 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     #expect(!site(.object(["type": .string("rect"), "ratio": .number(0.75)])).landscapeCovers)
     #expect(!site(.object(["type": .string("oval"), "ratio": .number(1.5)])).landscapeCovers)
     #expect(!site(.object(["type": .string("list")])).landscapeCovers)
+}
+
+/// A turned-off subscription's sources can be filed into the viewer's groups without turning it on first
+/// (#7886): the Add Sources picker asks for them, everywhere else they stay out.
+@Test func turnedOffSourcesListOnlyWhenAsked() throws {
+    let on = try document("https://one.example/a.json", keys: ["show"])
+    let off = try document("https://off.example/c.json", keys: ["filed", "kept", "secret", "pinned"])
+    let entries = [
+        entry("https://one.example/a.json", name: "One", enabled: true),
+        entry("https://off.example/c.json", name: "Off", enabled: false),
+    ]
+    let documents = ["https://one.example/a.json": on, "https://off.example/c.json": off]
+    let merged = try #require(Subscription.merge([on]))
+    let folderKey = { (site: Site) in SourceFolders.key(site, origin: merged.origin) }
+    // One turned-off source is already filed, one is hidden, one was pinned before the subscription went off.
+    let folder = SourceFolder(id: "mine", name: "Mine", keys: [SourceFolders.key(off.sites[0], origin: off.origin)])
+    var pinned = off.sites[3]
+    pinned.provenance = SourceProvenance(origin: off.origin, spider: nil)
+    let make = { (includeTurnedOff: Bool) in
+        SourceGroups.make(entries: entries, documents: documents, builtIns: [], builtInOrigin: merged.origin,
+                          mergedSites: merged.sites, pinOrder: [pinned],
+                          userHidden: { $0.sourceKey == "secret" && $0.origin(or: merged.origin) == off.origin },
+                          includeHidden: false, jarURL: nil, folders: [folder], folderKey: folderKey,
+                          includeTurnedOff: includeTurnedOff)
+    }
+    // Not asked: the turned-off subscription has no group of its own, as before.
+    #expect(make(false).map(\.id) == ["pinned", "https://one.example/a.json"])
+    // Asked: its filed source shows in the viewer's group, the rest under its own title, and the hidden one
+    // waits in Hidden, still hidden.
+    let groups = make(true)
+    #expect(groups.map(\.id) == ["pinned", SourceGroup.folderID("mine"), "https://one.example/a.json", "https://off.example/c.json", "hidden"])
+    #expect(groups[1].sites.map(\.sourceKey) == ["filed"])
+    #expect(groups[3].title == "Off")
+    #expect(groups[3].sites.map(\.sourceKey) == ["kept"])
+    #expect(groups[4].sites.map(\.sourceKey) == ["secret"])
+    // Each carries its own subscription, so its group key is the one filing it while on would have saved.
+    #expect(groups[3].sites.allSatisfy { $0.origin(or: merged.origin) == off.origin })
+    #expect(groups[3].sites.map(folderKey) == [SourceFolders.key(off.sites[1], origin: off.origin)])
+    // A one-source turned-off subscription counts for Select Single-Source only when asked.
+    let single = try document("https://single.example/s.json", keys: ["only"])
+    let singleEntry = entry("https://single.example/s.json", name: "Single", enabled: false)
+    let singleDocuments = ["https://single.example/s.json": single]
+    #expect(SubscriptionFiling.singleSourceKeys(entries: [singleEntry], documents: singleDocuments).isEmpty)
+    #expect(SubscriptionFiling.singleSourceKeys(entries: [singleEntry], documents: singleDocuments, includeTurnedOff: true)
+            == [SourceFolders.key(single.sites[0], origin: single.origin)])
 }

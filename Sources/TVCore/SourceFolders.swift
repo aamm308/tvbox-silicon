@@ -92,9 +92,15 @@ public struct SourceFolder: Codable, Equatable, Sendable, Identifiable {
 
     /// Several sources at once, in the order given, with one save and one sync.
     public func move(_ sites: [Site], origin: URL, to id: String?) {
-        guard !sites.isEmpty, id == nil || folders.contains(where: { $0.id == id }) else { return }
+        move(keys: sites.map { Self.key($0, origin: origin) }, to: id)
+    }
+
+    /// The same, by the sources' keys: the Add Sources picker holds keys, and a turned-off subscription's
+    /// sources have no merged origin to key them against (#7886).
+    public func move(keys: [String], to id: String?) {
+        guard !keys.isEmpty, id == nil || folders.contains(where: { $0.id == id }) else { return }
         var seen = Set<String>()
-        let keys = sites.map { Self.key($0, origin: origin) }.filter { seen.insert($0).inserted }
+        let keys = keys.filter { seen.insert($0).inserted }
         let moved = Set(keys)
         let next = folders.map { folder in
             var folder = folder

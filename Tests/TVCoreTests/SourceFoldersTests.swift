@@ -188,3 +188,20 @@ private func defaults() throws -> (UserDefaults, String) {
                                     folders: [folder], folderKey: key)
     #expect(!removed.contains { $0.folderID == "g" })
 }
+
+/// The Add Sources picker moves by key, so a turned-off subscription's sources file under the same keys
+/// turning it back on would look up (#7886).
+@Test @MainActor func sourceFoldersMoveByKey() throws {
+    let (store, suite) = try defaults()
+    defer { store.removePersistentDomain(forName: suite) }
+    let origin = URL(string: "https://off.example/c.json")!
+    let off = try document(origin.absoluteString, keys: ["a", "b"])
+    let folders = SourceFolders(defaults: store)
+    let id = try #require(folders.create(named: "Mine", origin: origin))
+    let keys = off.sites.map { SourceFolders.key($0, origin: origin) }
+    folders.move(keys: keys + keys, to: id)
+    #expect(folders.folder(id: id)?.keys == keys)
+    #expect(off.sites.allSatisfy { folders.folder(containing: $0, origin: origin)?.id == id })
+    folders.move(keys: [keys[0]], to: nil)
+    #expect(folders.folder(id: id)?.keys == [keys[1]])
+}
